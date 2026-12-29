@@ -43,6 +43,7 @@
     key: PREFIX + "gemini_key",
     ai: PREFIX + "ai_mode",
     rate: PREFIX + "rate",
+    guide: PREFIX + "guide",
     turns: PREFIX + "stats.turns",
     streak: PREFIX + "stats.streak",
     lastDay: PREFIX + "stats.lastDay",
@@ -119,6 +120,11 @@
     timer: null,
     aiBusy: false,
     hintModelOpen: false,
+    guideSetting: lsGet(K.guide, ""),   // "" = grade default | "on" | "off"
+    guideTab: "blocks",                  // "blocks" | "shadow" | "direct"
+    guideSel: {},                        // { qid: [[chipIdx...], [chipIdx...], [chipIdx...]] }
+    guideShadowDone: {},                 // { qid: { sentenceIdx: true } }
+    guideInjected: "",                   // last text the guide wrote into the input
     toastTimer: null
   };
 
@@ -164,7 +170,7 @@
   function closeModal() { var root = $("#modalRoot"); if (root) root.innerHTML = ""; }
 
   /* ================= Speech ================= */
-  function speak(text) {
+  function speak(text, rate) {
     if (!text) return;
     var synth = window.speechSynthesis;
     if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
@@ -175,7 +181,7 @@
       synth.cancel();
       var u = new SpeechSynthesisUtterance(text);
       u.lang = "en-US";
-      u.rate = parseFloat(state.rate) || 1;
+      u.rate = rate ? parseFloat(rate) : (parseFloat(state.rate) || 1);
       try {
         var voices = synth.getVoices ? synth.getVoices() : [];
         for (var i = 0; i < voices.length; i++) {
@@ -815,11 +821,14 @@
           '<button type="button" class="text-btn" id="editSurveyBtn">서베이 수정 ›</button>' +
         "</div>" +
       "</section>" +
-      '<button type="button" class="hero-rec" id="heroRec" aria-label="오늘의 추천 질문으로 AI 회화 시작하기">' +
-        '<span class="hero-kicker">오늘의 추천 · 내 서베이 기반</span>' +
+      '<section class="hero-rec" id="heroRec" aria-label="오늘의 추천 질문">' +
+        '<div class="hero-top">' +
+          '<span class="hero-kicker">오늘의 추천 · 내 서베이 기반</span>' +
+          '<button type="button" class="hero-free" id="heroFree">AI 회화 시작하기 →</button>' +
+        "</div>" +
         '<span class="hero-q">' + esc(rec.q.en) + "</span>" +
-        '<span class="hero-cta">AI 회화 시작하기 →</span>' +
-      "</button>" +
+        '<button type="button" class="hero-cta" id="heroGuide">🧩 오늘의 가이드 연습 시작 →</button>' +
+      "</section>" +
       '<div class="sec-head"><h2>실전 모드</h2><span class="sec-note">오픽 실제 유형 그대로</span></div>' +
       '<div class="mode-grid" id="modeGrid">' + modeCards + "</div>";
   }
@@ -1017,6 +1026,12 @@
     if (!q) return;
     startSession({ mode: mode, title: title, questions: [q] });
   }
+  function startGuidePractice() {
+    setGuideSetting(true, true);
+    state.guideTab = "blocks";
+    var rec = state.rec || computeRecommended();
+    startSingle("recommend", rec.q, "🧩 초급 가이드 연습");
+  }
   function startCombo(topicId) {
     var t = findTopic(topicId);
     if (!t) return;
@@ -1047,6 +1062,7 @@
     };
     state.hintModelOpen = false;
     closeHint();
+    state.guideTab = "blocks";
     setView("chat");
     enterQuestion();
   }
@@ -1073,6 +1089,9 @@
     s.messages.push({ role: "ava", kind: "question", qid: q.id, text: q.en, ko: q.ko, showKo: false });
     state.hintModelOpen = false;
     closeHint();
+    state.guideSel[q.id] = [[], [], []];
+    state.guideShadowDone[q.id] = {};
+    state.guideInjected = "";
     var input = $("#answerInput");
     input.value = "";
     autoGrow();
@@ -1142,12 +1161,19 @@
     var before = scrollEl.scrollTop;
     var lastUserIdx = -1;
     s.messages.forEach(function (m, i) { if (m.role === "user" && m.fb && !m.pending) lastUserIdx = i; });
+    var lastIdx = s.messages.length - 1;
+    var lastMsg = s.messages[lastIdx];
+    // The beginner guide opens right under the current question bubble until it is answered.
+    var showGuide = !!(lastMsg && lastMsg.role === "ava" && lastMsg.kind === "question");
+    var curQ = s.questions[s.index];
     var html = s.messages.map(function (m, i) {
       if (m.role === "ava") {
-        return '<div class="msg ava" data-i="' + i + '"><div class="bubble"><p class="bubble-text">' + esc(m.text) + '</p>' +
+        var isCurQ = (i === lastIdx && showGuide);
+        return '<div class="msg ava' + (isCurQ ? " q-current" : "") + '" data-i="' + i + '"><div class="bubble"><p class="bubble-text">' + esc(m.text) + '</p>' +
           '<p class="bubble-ko"' + (m.showKo ? "" : " hidden") + ">" + esc(m.ko || "") + "</p></div>" +
           '<div class="bubble-tools"><button type="button" class="tool-btn" data-act="speak" data-text="' + esc(m.text) + '">🔊 발음</button>' +
-          '<button type="button" class="tool-btn" data-act="toggle-ko" data-i="' + i + '" aria-pressed="' + (m.showKo ? "true" : "false") + '">' + (m.showKo ? "해석 숨기기" : "해석 보기") + "</button></div></div>";
+          '<button type="button" class="tool-btn" data-act="toggle-ko" data-i="' + i + '" aria-pressed="' + (m.showKo ? "true" : "false") + '">' + (m.showKo ? "해석 숨기기" : "해석 보기") + "</button></div></div>" +
+          (isCurQ ? guideCardHTML(curQ) : "");
       }
       var inner = '<div class="msg user" data-i="' + i + '"><div class="bubble">' + esc(m.text) + "</div>";
       if (m.pending) inner += '<div class="pending-card"><span class="spinner"></span>AI가 오픽 기준으로 채점하고 있어요…</div>';
@@ -1156,8 +1182,17 @@
       return inner;
     }).join("");
     $("#chatList").innerHTML = html;
-    if (doScroll) scrollEl.scrollTop = scrollEl.scrollHeight;
-    else scrollEl.scrollTop = before;
+    if (doScroll) {
+      if (showGuide) {
+        var qEl = scrollEl.querySelector(".msg.ava.q-current");
+        if (qEl) {
+          var delta = qEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+          scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + delta - 2);
+        } else scrollEl.scrollTop = 0;
+      } else {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    } else scrollEl.scrollTop = before;
   }
 
   /* ---------- Timer ---------- */
@@ -1242,6 +1277,7 @@
     var input = $("#answerInput");
     var cur = input.value.trim();
     input.value = cur ? cur + " " + text : text;
+    state.guideInjected = "";
     closeHint();
     autoGrow();
     updateSendState();
@@ -1263,6 +1299,247 @@
       var added = toggleSave({ en: act.dataset.text, ko: state.grade + " 모범 답안", source: "모범 답안 · " + (q.shortKo || q.typeLabel || "오픽") });
       toast(added ? "표현장에 저장했어요 ★" : "표현장에서 뺐어요");
       renderHint();
+      return;
+    }
+  }
+
+  /* ---------- v2 초급 가이드 (블록 조립 · 따라 말하기 · 직접 입력) ---------- */
+  function isGuideOn() {
+    if (state.guideSetting === "on") return true;
+    if (state.guideSetting === "off") return false;
+    // Default: ON for the beginner target grades (IM1·IM2), OFF for the higher grades.
+    return state.grade === "IM1·IM2";
+  }
+  function setGuideSetting(on, silent) {
+    state.guideSetting = on ? "on" : "off";
+    lsSet(K.guide, state.guideSetting);
+    if (!silent) toast(on ? "초급 가이드를 켰어요" : "초급 가이드를 껐어요");
+  }
+  function guideOf(q) {
+    return (q && q.guide && q.guide.blocks && q.guide.blocks.length === 3) ? q.guide : null;
+  }
+  function guideSelFor(q) {
+    if (!state.guideSel[q.id]) state.guideSel[q.id] = [[], [], []];
+    var sel = state.guideSel[q.id];
+    while (sel.length < 3) sel.push([]);
+    return sel;
+  }
+  function guideShadowDoneFor(qid) {
+    if (!state.guideShadowDone[qid]) state.guideShadowDone[qid] = {};
+    return state.guideShadowDone[qid];
+  }
+  function splitSentences(text) {
+    var out = [];
+    var m;
+    var re = /[^.!?]+[.!?]+/g;
+    var t = String(text || "");
+    while ((m = re.exec(t))) { var s = m[0].trim(); if (s) out.push(s); }
+    if (!out.length && t.trim()) out.push(t.trim());
+    return out;
+  }
+  function joinChips(ens, mode) {
+    if (ens.length <= 1) return ens.join("");
+    if (mode === "and") {
+      if (ens.length === 2) return ens[0] + " and " + ens[1];
+      return ens.slice(0, -1).join(", ") + ", and " + ens[ens.length - 1];
+    }
+    return ens.join(" ");
+  }
+  function composeGuide(q) {
+    var g = guideOf(q);
+    if (!g) return { text: "", parts: [], filled: 0 };
+    var sel = guideSelFor(q);
+    var parts = [];
+    var filled = 0;
+    g.blocks.forEach(function (b, bi) {
+      var idxs = (sel[bi] || []).slice().sort(function (a, b2) { return a - b2; });
+      if (!idxs.length) { parts.push(""); return; }
+      var ens = idxs.map(function (ci) { return (b.chips[ci] && b.chips[ci].en) || ""; }).filter(Boolean);
+      if (!ens.length) { parts.push(""); return; }
+      filled++;
+      var body = [b.lead, joinChips(ens, b.join)].filter(function (x) { return x; }).join(" ");
+      parts.push(body + (b.punct || "."));
+    });
+    return { text: parts.filter(Boolean).join(" "), parts: parts, filled: filled };
+  }
+  function guideShadowSentences(q) {
+    var g = guideOf(q);
+    var sents = splitSentences(buildModel(q, state.grade));
+    var map = {};
+    if (g && g.shadow) g.shadow.forEach(function (s) { if (s && s.en) map[s.en] = s.ko || ""; });
+    if (!sents.length && g && g.shadow) sents = g.shadow.map(function (s) { return s.en; });
+    return sents.map(function (en) { return { en: en, ko: map[en] || "" }; });
+  }
+  function setGuideInput(text) {
+    var input = $("#answerInput");
+    if (!input) return;
+    if (text) { input.value = text; state.guideInjected = text; }
+    else if (state.guideInjected && input.value === state.guideInjected) { input.value = ""; state.guideInjected = ""; }
+    autoGrow();
+    updateSendState();
+  }
+
+  function guideTabsHTML() {
+    var tabs = [
+      { id: "blocks", label: "① 블록 조립" },
+      { id: "shadow", label: "② 따라 말하기" },
+      { id: "direct", label: "③ 직접 입력" }
+    ];
+    return '<div class="guide-tabs" role="tablist" aria-label="초급 가이드 방식">' + tabs.map(function (t) {
+      return '<button type="button" class="guide-tab" role="tab" data-g="tab" data-tab="' + t.id + '" aria-selected="' + (state.guideTab === t.id) + '">' + t.label + "</button>";
+    }).join("") + "</div>";
+  }
+
+  function guideBlocksHTML(q) {
+    var g = guideOf(q);
+    if (!g) return "";
+    var sel = guideSelFor(q);
+    var comp = composeGuide(q);
+    var html = '<div class="guide-blocks">';
+    g.blocks.forEach(function (b, bi) {
+      var chosen = sel[bi] || [];
+      var chips = b.chips.map(function (c, ci) {
+        var on = chosen.indexOf(ci) >= 0;
+        return '<button type="button" class="gchip" data-g="chip" data-b="' + bi + '" data-c="' + ci + '" aria-pressed="' + on + '">' +
+          '<span class="gchip-en">' + esc(c.en) + "</span>" + (c.ko ? '<span class="gchip-ko">' + esc(c.ko) + "</span>" : "") + "</button>";
+      }).join("");
+      html += '<section class="gblock' + (chosen.length ? " on" : "") + '" data-b="' + bi + '">' +
+        '<div class="gblock-lead"><span class="gblock-lead-text">' + esc(b.lead) + "</span></div>" +
+        '<div class="gblock-sub"><span class="gblock-tag">' + esc(b.tag) + "</span>" + (b.ko ? '<span class="gblock-ko">' + esc(b.ko) + "</span>" : "") +
+          '<span class="gblock-count">' + (chosen.length ? chosen.length + "개 선택" : (b.multi ? "여러 개 선택" : "하나 선택")) + "</span></div>" +
+        '<div class="gchips">' + chips + "</div>" +
+        "</section>";
+    });
+    html += "</div>";
+    html += '<div class="gpreview' + (comp.text ? " ready" : "") + '" data-filled="' + comp.filled + '">' +
+      '<div class="gpreview-top"><span class="gpreview-label">조립 미리보기</span><span class="gpreview-count">' + comp.filled + " / 3 단계</span></div>" +
+      '<p class="gpreview-text' + (comp.text ? "" : " empty") + '">' + (comp.text ? esc(comp.text) : "칩을 누르면 여기에 영어 문장이 차례로 완성돼요.") + "</p>" +
+      '<div class="gpreview-actions">' +
+        '<button type="button" class="gsubmit-btn" data-g="submit"' + (comp.text ? "" : " disabled") + ">이대로 답변 제출 →</button>" +
+        '<button type="button" class="gclear-btn" data-g="clear"' + (comp.text ? "" : " disabled") + ">다시 고르기</button>" +
+      "</div></div>";
+    return html;
+  }
+
+  function guideShadowHTML(q) {
+    var sents = guideShadowSentences(q);
+    var done = guideShadowDoneFor(q.id);
+    var doneCount = sents.filter(function (_, i) { return !!done[i]; }).length;
+    var html = '<div class="gshadow-head"><span class="gshadow-title">한 문장씩 듣고 따라 말해 보세요</span><span class="gshadow-count">' + doneCount + " / " + sents.length + " 완료</span></div>";
+    html += '<div class="gs-list">' + sents.map(function (s, i) {
+      var on = !!done[i];
+      return '<div class="gs-item' + (on ? " done" : "") + '" data-s="' + i + '">' +
+        '<p class="gs-en">' + esc(s.en) + "</p>" +
+        (s.ko ? '<p class="gs-ko">' + esc(s.ko) + "</p>" : "") +
+        '<div class="gs-btns">' +
+          '<button type="button" class="gs-btn gs-listen" data-g="speak" data-text="' + esc(s.en) + '" data-rate="0.85" aria-label="천천히 듣기">🔊 0.85x</button>' +
+          '<button type="button" class="gs-btn gs-done" data-g="shadow-done" data-s="' + i + '" aria-pressed="' + on + '">' + (on ? "✓ 따라 말했어요" : "✓ 따라 말했어요") + "</button>" +
+          '<button type="button" class="gs-btn gs-submit" data-g="shadow-submit" data-s="' + i + '">이 문장으로 답변 제출하기</button>' +
+        "</div></div>";
+    }).join("") + "</div>";
+    html += '<div class="gpreview-actions gshadow-actions">' +
+      '<button type="button" class="gsubmit-btn" data-g="shadow-submit-all">전체 문장으로 답변 제출 →</button>' +
+      "</div>";
+    return html;
+  }
+
+  function guideDirectHTML(q) {
+    return '<div class="gdirect">' +
+      '<p class="gdirect-text">키보드나 🎙️ 마이크로 자유롭게 영어로 답해 보세요.</p>' +
+      (q && q.ko ? '<p class="gdirect-ko">질문 뜻 · ' + esc(q.ko) + "</p>" : "") +
+      '<div class="gdirect-actions"><button type="button" class="gs-btn" data-g="tab" data-tab="blocks">① 블록 조립으로 돌아가기</button></div>' +
+      "</div>";
+  }
+
+  function guideCardHTML(q) {
+    if (!isGuideOn()) {
+      return '<div class="guide-offbar"><span>🧩 초급 가이드가 꺼져 있어요</span><button type="button" class="guide-on-btn" data-g="toggle" aria-pressed="false">가이드 켜기</button></div>';
+    }
+    if (!guideOf(q)) return "";
+    var body = state.guideTab === "shadow" ? guideShadowHTML(q) : (state.guideTab === "direct" ? guideDirectHTML(q) : guideBlocksHTML(q));
+    return '<section class="guide-card" aria-label="초급 가이드">' +
+      '<div class="guide-head"><span class="guide-title">🧩 초급 가이드</span><span class="guide-grade">' + esc(state.grade) + "</span>" +
+        '<button type="button" class="guide-toggle" data-g="toggle" aria-pressed="true">가이드 끄기</button></div>' +
+      guideTabsHTML() + body +
+      "</section>";
+  }
+
+  function onGuideClick(e) {
+    var btn = e.target.closest("[data-g]");
+    if (!btn) return;
+    var s = state.session;
+    if (!s) return;
+    var q = s.questions[s.index];
+    if (!q) return;
+    var g = btn.dataset.g;
+    if (g === "toggle") {
+      var on = !isGuideOn();
+      setGuideSetting(on);
+      if (on) state.guideTab = "blocks";
+      renderChat(false);
+      return;
+    }
+    if (g === "tab") {
+      var tab = btn.dataset.tab;
+      if (tab === "blocks" || tab === "shadow" || tab === "direct") { state.guideTab = tab; renderChat(false); }
+      return;
+    }
+    if (g === "chip") {
+      var gd = guideOf(q);
+      if (!gd) return;
+      var bi = +btn.dataset.b, ci = +btn.dataset.c;
+      var b = gd.blocks[bi];
+      if (!b || !b.chips[ci]) return;
+      var sel = guideSelFor(q);
+      var cur = (sel[bi] || []).slice();
+      if (b.multi) {
+        var at = cur.indexOf(ci);
+        if (at >= 0) cur.splice(at, 1); else cur.push(ci);
+      } else {
+        cur = (cur.length === 1 && cur[0] === ci) ? [] : [ci];
+      }
+      sel[bi] = cur;
+      var comp = composeGuide(q);
+      setGuideInput(comp.text);
+      renderChat(false);
+      return;
+    }
+    if (g === "clear") {
+      state.guideSel[q.id] = [[], [], []];
+      setGuideInput("");
+      renderChat(false);
+      return;
+    }
+    if (g === "submit") {
+      var comp2 = composeGuide(q);
+      if (comp2.text) setGuideInput(comp2.text);
+      if ($("#answerInput").value.trim()) submitAnswer();
+      return;
+    }
+    if (g === "speak") { speak(btn.dataset.text, btn.dataset.rate || ""); return; }
+    if (g === "shadow-done") {
+      var si = +btn.dataset.s;
+      var done = guideShadowDoneFor(q.id);
+      if (done[si]) delete done[si]; else done[si] = true;
+      renderChat(false);
+      var sents = guideShadowSentences(q);
+      var n = sents.filter(function (_, i) { return !!done[i]; }).length;
+      if (n === sents.length) toast("모든 문장 따라 말했어요! 👏");
+      return;
+    }
+    if (g === "shadow-submit") {
+      var list = guideShadowSentences(q);
+      var item = list[+btn.dataset.s];
+      if (!item) return;
+      setGuideInput(item.en);
+      submitAnswer();
+      return;
+    }
+    if (g === "shadow-submit-all") {
+      var all = guideShadowSentences(q).map(function (x) { return x.en; }).join(" ");
+      if (!all) return;
+      setGuideInput(all);
+      submitAnswer();
       return;
     }
   }
@@ -1307,6 +1584,7 @@
     var um = { role: "user", qid: q.id, text: text, elapsed: elapsed, pending: isAiOn(), fb: null, showModel: false };
     s.messages.push(um);
     input.value = "";
+    state.guideInjected = "";
     autoGrow();
     updateSendState();
     closeHint();
@@ -1473,6 +1751,10 @@
   function openSettings() {
     var html = '<div class="sheet-head"><div class="sheet-title">설정</div><button type="button" class="sheet-close" data-set="close" aria-label="닫기">✕</button></div>' +
       '<div class="set-section">' +
+        '<div class="set-row"><span class="set-label">🧩 초급 가이드 모드</span><label class="switch-wrap"><input type="checkbox" class="switch" id="guideToggle" ' + (isGuideOn() ? "checked" : "") + ' aria-label="초급 가이드 사용"></label></div>' +
+        '<p class="set-desc">질문 아래에 항상 펼쳐진 가이드 카드를 보여 줘요. 칩을 눌러 문장을 조립하거나, 한 문장씩 따라 말할 수 있어요. IM1·IM2는 기본으로 켜져 있어요.</p>' +
+      "</div>" +
+      '<div class="set-section">' +
         '<div class="set-row"><span class="set-label">● AI 정밀 채점 (Gemini)</span><label class="switch-wrap"><input type="checkbox" class="switch" id="aiToggle" ' + (state.ai ? "checked" : "") + ' aria-label="AI 정밀 채점 사용"></label></div>' +
         '<p class="set-desc">Gemini AI가 오픽 기준으로 더 자세히 채점하고, 목표 등급에 맞춘 모범 답안과 꼬리 질문을 만들어 줘요. 꺼 두면 오프라인 채점으로 바로 동작해요.</p>' +
         '<div class="key-row"><input type="password" class="key-input" id="geminiKeyInput" placeholder="Gemini API 키 붙여넣기" autocomplete="off" spellcheck="false" aria-label="Gemini API 키" value="' + esc(state.key) + '"><button type="button" class="chip-btn" id="saveKeyBtn">저장</button></div>' +
@@ -1489,6 +1771,9 @@
     var status = $("#keyStatus", root);
 
     $('[data-set="close"]', root).addEventListener("click", closeModal);
+    $("#guideToggle", root).addEventListener("change", function (ev) {
+      setGuideSetting(ev.target.checked);
+    });
     $("#aiToggle", root).addEventListener("change", function (ev) {
       var on = ev.target.checked;
       if (on && !state.key) {
@@ -1575,7 +1860,9 @@
       var g = e.target.closest(".grade-chip");
       if (g) { selectGrade(g.dataset.grade); return; }
       if (e.target.closest("#editSurveyBtn")) { setView("survey"); return; }
-      if (e.target.closest("#heroRec")) { startSingle("recommend", state.rec.q, "✨ 오늘의 추천"); return; }
+      if (e.target.closest("#heroGuide")) { startGuidePractice(); return; }
+      if (e.target.closest("#heroFree")) { startSingle("recommend", state.rec.q, "✨ 오늘의 추천"); return; }
+      if (e.target.closest("#heroRec")) { startGuidePractice(); return; }
       var m = e.target.closest(".mode-card");
       if (m) handleMode(m.dataset.mode);
     });
@@ -1682,6 +1969,7 @@
       setView("home");
     });
     $("#chatList").addEventListener("click", onChatListClick);
+    $("#chatList").addEventListener("click", onGuideClick);
     $("#hintBtn").addEventListener("click", toggleHint);
     $("#hintPanel").addEventListener("click", onHintClick);
     $("#composer").addEventListener("submit", function (e) {
@@ -1689,7 +1977,10 @@
       if (state.aiBusy) return;
       submitAnswer();
     });
-    $("#answerInput").addEventListener("input", function () { autoGrow(); updateSendState(); });
+    $("#answerInput").addEventListener("input", function () {
+      if (state.guideInjected && $("#answerInput").value !== state.guideInjected) state.guideInjected = "";
+      autoGrow(); updateSendState();
+    });
     $("#answerInput").addEventListener("keydown", function (e) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -1724,12 +2015,15 @@
 
   // Small debug surface for local verification (no secrets).
   window.__SF = {
-    version: "1.0",
+    version: "2.0",
     state: state,
     buildModel: buildModel,
     buildAiPrompt: buildAiPrompt,
     gradeOffline: gradeOffline,
-    GEMINI_MODELS: GEMINI_MODELS
+    GEMINI_MODELS: GEMINI_MODELS,
+    isGuideOn: isGuideOn,
+    composeGuide: composeGuide,
+    guideShadowSentences: guideShadowSentences
   };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
