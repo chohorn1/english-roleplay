@@ -823,7 +823,7 @@
       "</section>" +
       '<section class="hero-rec" id="heroRec" aria-label="오늘의 추천 질문">' +
         '<div class="hero-top">' +
-          '<span class="hero-kicker">오늘의 추천 · 내 서베이 기반</span>' +
+          '<button type="button" class="hero-map" id="heroMap">🎮 단계별 학습 맵으로 시작 →</button>' +
           '<button type="button" class="hero-free" id="heroFree">AI 회화 시작하기 →</button>' +
         "</div>" +
         '<span class="hero-q">' + esc(rec.q.en) + "</span>" +
@@ -1068,6 +1068,7 @@
   }
   function sessionProgress(s) {
     var q = s.questions[s.index];
+    if (s.mode === "boss") return "Lv.4 보스전 · " + (s.index + 1) + " / " + s.questions.length + " · " + (q.shortKo || q.typeLabel || "실전");
     if (s.mode === "combo") return (s.index + 1) + " / " + s.questions.length + " · " + q.typeLabel;
     if (s.mode === "mock") return (s.index + 1) + " / " + s.questions.length + " · 미니 모의고사";
     if (s.mode === "intro") return "1번 · 고정 질문";
@@ -1149,6 +1150,7 @@
   function nextLabel() {
     var s = state.session;
     if (!s) return "다음";
+    if (s.mode === "boss" && s.index === s.questions.length - 1) return "🏆 보스 클리어 확인 →";
     if (s.mode === "mock" && s.index === s.questions.length - 1) return "결과 보기 →";
     if (s.index < s.questions.length - 1) return "다음 질문 →";
     return "연습 마치기";
@@ -1611,6 +1613,11 @@
   function onNext() {
     var s = state.session;
     if (!s) return;
+    if (s.mode === "boss" && s.index === s.questions.length - 1) {
+      stopTimer();
+      completeBoss(s);
+      return;
+    }
     if (s.mode === "mock" && s.index === s.questions.length - 1) {
       stopTimer();
       showReport();
@@ -1802,7 +1809,7 @@
   }
   function openConfirmReset() {
     var html = '<div class="sheet-head"><div class="sheet-title">학습 기록 초기화</div><button type="button" class="sheet-close" data-cf="cancel" aria-label="닫기">✕</button></div>' +
-      '<p class="confirm-text">연속 학습일과 완료한 답변 수, 저장한 표현을 모두 지울까요? 되돌릴 수 없어요.</p>' +
+      '<p class="confirm-text">연속 학습일과 완료한 답변 수, 저장한 표현, 학습 맵 진행도(XP·별·콤보)를 모두 지울까요? 되돌릴 수 없어요.</p>' +
       '<div class="confirm-btns"><button type="button" class="ghost-btn" data-cf="cancel">취소</button><button type="button" class="primary-btn danger-btn" data-cf="ok">초기화</button></div>';
     var root = openModal(html);
     $$('[data-cf="cancel"]', root).forEach(function (b) { b.addEventListener("click", openSettings); });
@@ -1813,22 +1820,807 @@
           var k = localStorage.key(i);
           if (k && k.indexOf(PREFIX + "stats.") === 0) toDelete.push(k);
           if (k && k.indexOf(K.vocabPrefix) === 0) toDelete.push(k);
+          if (k === K2.xp || k === K2.progress || k === K2.bestCombo) toDelete.push(k);
         }
       } catch (e) {}
       toDelete.forEach(lsDel);
       state.stats = { turns: 0, streak: 0, lastDay: "", todayDate: "", todayCount: 0 };
       state.vocab = [];
+      game.xp = 0; game.progress = {}; game.bestCombo = 0; game.combo = 0; game.play = null; game.mapTopic = null;
       closeModal();
       if (state.view === "vocab") renderVocab(); else renderHome();
       toast("학습 기록을 초기화했어요");
     });
   }
 
+  /* ================= v3 게임형 학습 맵 (4단계 · XP · 콤보 · 별점 · 효과음) ================= */
+  var K2 = {
+    xp: PREFIX + "game.xp",
+    progress: PREFIX + "game.progress",
+    bestCombo: PREFIX + "game.bestCombo",
+    sfx: PREFIX + "sfx"
+  };
+  var XP_PER_LEVEL = 100;
+
+  var GAME_TOPICS = [
+    { id: "intro", emoji: "🎤", name: "자기소개", sub: "1번 · 1분 자기소개", qids: ["intro-1"] },
+    { id: "cafe", emoji: "☕", name: "카페", sub: "묘사 · 습관 · 경험", qids: ["cafe-1", "cafe-2", "cafe-3"] },
+    { id: "work", emoji: "💼", name: "회사·업무", sub: "묘사 · 습관 · 경험", qids: ["work-1", "work-2", "work-3"] },
+    { id: "golf", emoji: "⛳", name: "골프 라운딩", sub: "묘사 · 습관 · 경험", qids: ["golf-1", "golf-2", "golf-3"] },
+    { id: "home", emoji: "🏠", name: "집·동네", sub: "묘사 · 습관 · 경험", qids: ["home-1", "home-2", "home-3"] },
+    { id: "travel", emoji: "✈️", name: "해외여행", sub: "묘사 · 습관 · 경험", qids: ["travel-1", "travel-2", "travel-3"] },
+    { id: "media", emoji: "🎬", name: "영화·음악", sub: "묘사 · 습관 · 경험", qids: ["media-1", "media-2", "media-3"] },
+    { id: "health", emoji: "💪", name: "건강·운동", sub: "묘사 · 습관 · 경험", qids: ["health-1", "health-2", "health-3"] },
+    { id: "roleplay", emoji: "🎭", name: "롤플레이 11~13번", sub: "상황 속 질문 3~4개", qids: ["rp-11", "rp-12", "rp-13"] },
+    { id: "sudden", emoji: "⚡", name: "돌발 14~15번", sub: "비교 · 사회 이슈", qids: ["sud-1", "sud-2", "sud-3", "sud-4", "sud-5", "sud-6"], bossQids: ["sud-1", "sud-2", "sud-3"] }
+  ];
+
+  var GAME_LEVELS = [
+    { id: "lv1", n: 1, emoji: "👂", name: "듣고 뜻 맞추기", tag: "워밍업", desc: "영어를 듣고 알맞은 뜻을 골라요 · 3문장", xp: 10, type: "quiz" },
+    { id: "lv2", n: 2, emoji: "🧩", name: "문장 퍼즐 맞추기", tag: "어순 게임", desc: "섞인 블록을 순서대로 탭해 문장 완성 · 3문장", xp: 15, type: "puzzle" },
+    { id: "lv3", n: 3, emoji: "🗣️", name: "빈칸 채우기 & 따라 말하기", tag: "핵심 표현", desc: "빈칸을 채우고 0.85x로 듣고 따라 말해요 · 3문장", xp: 15, type: "blank" },
+    { id: "lv4", n: 4, emoji: "🎤", name: "실전 오픽 보스전", tag: "보스", desc: "실전 대화 + 초급 가이드 + 즉시 채점 · 별 1~3", xp: 30, type: "boss" }
+  ];
+  function gameLevelById(id) { for (var i = 0; i < GAME_LEVELS.length; i++) if (GAME_LEVELS[i].id === id) return GAME_LEVELS[i]; return GAME_LEVELS[0]; }
+  function gameLevelIndex(id) { for (var i = 0; i < GAME_LEVELS.length; i++) if (GAME_LEVELS[i].id === id) return i; return 0; }
+  function gameTopic(id) { for (var i = 0; i < GAME_TOPICS.length; i++) if (GAME_TOPICS[i].id === id) return GAME_TOPICS[i]; return null; }
+  function gameQuestion(qid) { return D.QUESTION_MAP[qid] || (qid === "intro-1" ? D.INTRO : null); }
+
+  function parseProgress(raw) {
+    var out = {};
+    if (!raw) return out;
+    try {
+      var o = JSON.parse(raw);
+      if (!o || typeof o !== "object") return out;
+      Object.keys(o).forEach(function (tid) {
+        if (!gameTopic(tid)) return;
+        var p = o[tid]; if (!p || typeof p !== "object") return;
+        var clean = {};
+        GAME_LEVELS.forEach(function (lv) {
+          var s = parseInt(p[lv.id], 10) || 0;
+          if (s > 0) clean[lv.id] = Math.max(1, Math.min(3, s));
+        });
+        if (Object.keys(clean).length) out[tid] = clean;
+      });
+    } catch (e) {}
+    return out;
+  }
+
+  var game = {
+    xp: Math.max(0, parseInt(lsGet(K2.xp, "0"), 10) || 0),
+    progress: parseProgress(lsGet(K2.progress, "")),
+    bestCombo: Math.max(0, parseInt(lsGet(K2.bestCombo, "0"), 10) || 0),
+    combo: 0,
+    sfxOn: lsGet(K2.sfx, "on") !== "off",
+    mapTopic: null,
+    play: null
+  };
+
+  function gameLevelOf(xp) { return Math.floor(xp / XP_PER_LEVEL) + 1; }
+  function gameXpInLevel(xp) { return xp % XP_PER_LEVEL; }
+  function topicClearedLevels(tid) {
+    var p = game.progress[tid] || {}, n = 0;
+    GAME_LEVELS.forEach(function (lv) { if (p[lv.id]) n++; });
+    return n;
+  }
+  function topicStars(tid) {
+    var p = game.progress[tid] || {}, n = 0;
+    GAME_LEVELS.forEach(function (lv) { n += (p[lv.id] || 0); });
+    return n;
+  }
+  function totalStars() { var n = 0; GAME_TOPICS.forEach(function (t) { n += topicStars(t.id); }); return n; }
+  function clearedStages() { var n = 0; GAME_TOPICS.forEach(function (t) { n += topicClearedLevels(t.id); }); return n; }
+  function totalStages() { return GAME_TOPICS.length * GAME_LEVELS.length; }
+  function maxStarsTotal() { return totalStages() * 3; }
+
+  function nextRecommended() {
+    for (var i = 0; i < GAME_TOPICS.length; i++) {
+      var t = GAME_TOPICS[i], p = game.progress[t.id] || {};
+      for (var j = 0; j < GAME_LEVELS.length; j++) {
+        if (!p[GAME_LEVELS[j].id]) return { topic: t, level: GAME_LEVELS[j] };
+      }
+    }
+    return null;
+  }
+  function nextTopicAfter(tid) {
+    var at = -1;
+    for (var i = 0; i < GAME_TOPICS.length; i++) if (GAME_TOPICS[i].id === tid) { at = i; break; }
+    for (var k = 1; k <= GAME_TOPICS.length; k++) {
+      var t = GAME_TOPICS[(at + k + GAME_TOPICS.length) % GAME_TOPICS.length];
+      if (t.id !== tid && topicClearedLevels(t.id) < GAME_LEVELS.length) return t;
+    }
+    var cur = gameTopic(tid);
+    return (cur && topicClearedLevels(tid) < GAME_LEVELS.length) ? cur : null;
+  }
+
+  function saveXp() { lsSet(K2.xp, game.xp); }
+  function saveProgress() { lsSet(K2.progress, JSON.stringify(game.progress)); }
+  function bumpCombo() {
+    game.combo++;
+    if (game.combo > game.bestCombo) { game.bestCombo = game.combo; lsSet(K2.bestCombo, game.bestCombo); }
+  }
+  function awardXp(n, withCombo) {
+    var before = gameLevelOf(game.xp);
+    if (withCombo) bumpCombo();
+    game.xp += n;
+    saveXp();
+    var after = gameLevelOf(game.xp);
+    updateHud();
+    if (after > before) {
+      toast("🎉 레벨 업! Lv." + after);
+      setTimeout(function () { playSfx("levelup"); }, 320);
+    }
+  }
+  function breakCombo() { game.combo = 0; updateHud(); }
+  function saveStage(tid, lvId, stars) {
+    if (!game.progress[tid]) game.progress[tid] = {};
+    var prev = game.progress[tid][lvId] || 0;
+    if (stars > prev) game.progress[tid][lvId] = stars;
+    saveProgress();
+  }
+
+  /* ---------- 효과음 (Web Audio API · 외부 파일 없음 · 안전 폴백) ---------- */
+  var audioCtx = null;
+  function getAudioCtx() {
+    if (audioCtx) return audioCtx;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try { audioCtx = new AC(); } catch (e) { audioCtx = null; }
+    return audioCtx;
+  }
+  function sfxTone(ctx, freq, at, dur, type, vol) {
+    var o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, at);
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(vol, at + 0.014);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(at); o.stop(at + dur + 0.03);
+  }
+  function playSfx(kind) {
+    if (!game.sfxOn) return;
+    var ctx = getAudioCtx();
+    if (!ctx) return;
+    try {
+      if (ctx.state === "suspended" && ctx.resume) { try { ctx.resume(); } catch (e) {} }
+      var t = ctx.currentTime + 0.01;
+      if (kind === "correct") { sfxTone(ctx, 659.25, t, 0.13, "sine", 0.07); sfxTone(ctx, 987.77, t + 0.09, 0.2, "sine", 0.07); }
+      else if (kind === "tap") { sfxTone(ctx, 540, t, 0.05, "triangle", 0.05); }
+      else if (kind === "wrong") { sfxTone(ctx, 185, t, 0.15, "sawtooth", 0.045); }
+      else if (kind === "clear") { [523.25, 659.25, 783.99, 1046.5].forEach(function (f, i) { sfxTone(ctx, f, t + i * 0.1, 0.24, "triangle", 0.065); }); }
+      else if (kind === "levelup") { [783.99, 987.77, 1318.51].forEach(function (f, i) { sfxTone(ctx, f, t + i * 0.08, 0.2, "sine", 0.06); }); }
+    } catch (e) {}
+  }
+  function toggleSfx() {
+    game.sfxOn = !game.sfxOn;
+    lsSet(K2.sfx, game.sfxOn ? "on" : "off");
+    updateHud();
+    if (game.sfxOn) playSfx("tap");
+    toast(game.sfxOn ? "효과음 켬 🔊" : "효과음 끔 🔇");
+  }
+
+  /* ---------- 상단 게이밍 HUD ---------- */
+  function hudHTML() {
+    var lv = gameLevelOf(game.xp), inLv = gameXpInLevel(game.xp);
+    return '<div class="game-hud" data-hud-root aria-label="게임 현황">' +
+      '<span class="hud-lv" data-hud="lv">Lv.' + lv + '</span>' +
+      '<div class="hud-xp"><div class="hud-xp-track"><div class="hud-xp-fill" data-hud="xpfill" style="width:' + inLv + '%"></div></div>' +
+        '<span class="hud-xp-text" data-hud="xptext">' + inLv + ' / ' + XP_PER_LEVEL + ' XP</span></div>' +
+      '<span class="hud-chip hud-combo" data-hud="combo" aria-label="콤보">🔥 ' + game.combo + '</span>' +
+      '<span class="hud-chip hud-stars" data-hud="stars" aria-label="총 별점">★ ' + totalStars() + '</span>' +
+      '<button type="button" class="hud-sfx" data-hud="sfx" aria-label="' + (game.sfxOn ? "효과음 끄기" : "효과음 켜기") + '" aria-pressed="' + (game.sfxOn ? "true" : "false") + '">' + (game.sfxOn ? "🔊" : "🔇") + '</button>' +
+      "</div>";
+  }
+  function updateHud() {
+    var lv = gameLevelOf(game.xp), inLv = gameXpInLevel(game.xp);
+    $$('[data-hud="lv"]').forEach(function (el) { el.textContent = "Lv." + lv; });
+    $$('[data-hud="xpfill"]').forEach(function (el) { el.style.width = inLv + "%"; });
+    $$('[data-hud="xptext"]').forEach(function (el) { el.textContent = inLv + " / " + XP_PER_LEVEL + " XP"; });
+    $$('[data-hud="combo"]').forEach(function (el) { el.textContent = "🔥 " + game.combo; el.classList.toggle("hot", game.combo >= 3); });
+    $$('[data-hud="stars"]').forEach(function (el) { el.textContent = "★ " + totalStars(); });
+    $$('[data-hud="sfx"]').forEach(function (el) {
+      el.textContent = game.sfxOn ? "🔊" : "🔇";
+      el.setAttribute("aria-pressed", game.sfxOn ? "true" : "false");
+      el.setAttribute("aria-label", game.sfxOn ? "효과음 끄기" : "효과음 켜기");
+    });
+  }
+  function hudPop(sel) {
+    $$(sel).forEach(function (el) {
+      el.classList.remove("pop");
+      try { el.getBoundingClientRect(); } catch (e) {}
+      el.classList.add("pop");
+    });
+  }
+  function shakeEl(sel) {
+    var el = document.querySelector(sel);
+    if (!el) return;
+    el.classList.remove("shake");
+    try { el.getBoundingClientRect(); } catch (e) {}
+    el.classList.add("shake");
+  }
+
+  /* ---------- 연습 문장 만들기 (SF_DATA.GUIDES 섀도잉 문장·해석 그대로 재활용) ---------- */
+  var _allPoolCache = null;
+  function allShadowPool() {
+    if (_allPoolCache) return _allPoolCache;
+    var out = [];
+    D.ALL_QUESTIONS.forEach(function (q) {
+      var g = q.guide || (D.GUIDES && D.GUIDES[q.id]);
+      if (g && g.shadow) g.shadow.forEach(function (s) { if (s && s.en && s.ko) out.push({ en: String(s.en).trim(), ko: String(s.ko).trim(), qid: q.id }); });
+    });
+    _allPoolCache = out;
+    return out;
+  }
+  function topicPool(t) {
+    var out = [];
+    (t.qids || []).forEach(function (qid) {
+      var q = gameQuestion(qid);
+      var g = q && (q.guide || (D.GUIDES && D.GUIDES[qid]));
+      if (g && g.shadow) g.shadow.forEach(function (s) { if (s && s.en && s.ko) out.push({ en: String(s.en).trim(), ko: String(s.ko).trim(), qid: qid }); });
+    });
+    return out;
+  }
+  function seedNum(str) {
+    var h = 2166136261;
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul ? Math.imul(h, 16777619) : (h * 16777619) | 0; }
+    return (h >>> 0) || 1;
+  }
+  function seededShuffle(arr, seedStr) {
+    var a = arr.slice(), s = seedNum(seedStr);
+    function rnd() { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }
+    for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(rnd() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; }
+    return a;
+  }
+  function pickSpread(pool, offset, count) {
+    var n = pool.length, out = [], used = {};
+    if (!n) return out;
+    for (var i = 0; i < count; i++) {
+      var idx = (Math.floor((i * n) / count) + offset) % n, guard = 0;
+      while (used[idx] && guard < n) { idx = (idx + 1) % n; guard++; }
+      used[idx] = true;
+      out.push(pool[idx]);
+    }
+    return out;
+  }
+
+  function buildQuizItems(t) {
+    var pool = topicPool(t);
+    if (!pool.length) return [];
+    var global = allShadowPool();
+    var picked = pickSpread(pool, 0, 3);
+    return picked.map(function (p, i) {
+      var ds = [], seen = {};
+      seen[p.ko] = true;
+      function addFrom(list, step, bias) {
+        for (var k = 0; k < list.length && ds.length < 3; k++) {
+          var cand = list[(bias + k * step) % list.length];
+          if (cand && cand.ko && !seen[cand.ko]) { seen[cand.ko] = true; ds.push(cand.ko); }
+        }
+      }
+      addFrom(pool, 1, i + 1);
+      addFrom(pool, 2, i * 3 + 1);
+      if (ds.length < 3) addFrom(global, 7, i * 11 + 3);
+      if (ds.length < 3) addFrom(global, 13, i * 17 + 5);
+      var choices = seededShuffle([p.ko].concat(ds.slice(0, 3)), t.id + ":quiz:" + i + ":" + p.en);
+      return { en: p.en, ko: p.ko, choices: choices };
+    });
+  }
+
+  var PUZZLE_LEAD = { a: 1, an: 1, the: 1, my: 1, your: 1, our: 1, his: 1, her: 1, their: 1, its: 1, this: 1, that: 1, these: 1, those: 1, some: 1, many: 1, in: 1, on: 1, at: 1, to: 1, for: 1, of: 1, with: 1, from: 1, about: 1, by: 1, near: 1, is: 1, are: 1, was: 1, were: 1, am: 1, be: 1, has: 1, have: 1, had: 1, will: 1, can: 1, could: 1, would: 1, do: 1, does: 1, did: 1, not: 1, very: 1, really: 1, also: 1, usually: 1, sometimes: 1, often: 1, always: 1, i: 1, we: 1, you: 1, they: 1, it: 1, he: 1, she: 1, there: 1 };
+  function puzzleChunks(en) {
+    var tokens = String(en).trim().split(/\s+/).filter(Boolean);
+    if (tokens.length <= 4) return tokens.slice();
+    var out = [];
+    for (var i = 0; i < tokens.length; i++) {
+      var raw = tokens[i].toLowerCase().replace(/[^a-z']/g, "");
+      if (PUZZLE_LEAD[raw] && i + 1 < tokens.length) { out.push(tokens[i] + " " + tokens[i + 1]); i++; }
+      else out.push(tokens[i]);
+    }
+    if (out.length < 4) return tokens.slice();
+    return out;
+  }
+  function buildPuzzleItems(t) {
+    var pool = topicPool(t);
+    if (!pool.length) return [];
+    var picked = pickSpread(pool, 1, 3);
+    return picked.map(function (p, i) {
+      var blocks = puzzleChunks(p.en);
+      var order = seededShuffle(blocks.map(function (_, k) { return k; }), t.id + ":pz:" + i + ":" + p.en);
+      var inOrder = order.every(function (v, k) { return v === k; });
+      if (inOrder && order.length > 1) order = order.slice().reverse();
+      return { en: p.en, ko: p.ko, blocks: blocks, order: order };
+    });
+  }
+
+  var BLANK_GLUE = { and: 1, but: 1, or: 1, so: 1, with: 1, in: 1, on: 1, at: 1, for: 1, of: 1, to: 1, a: 1, an: 1, the: 1, is: 1, are: 1, was: 1, were: 1, am: 1, be: 1, been: 1, very: 1, really: 1, also: 1, not: 1, my: 1, your: 1, our: 1, his: 1, her: 1, their: 1, its: 1, it: 1, i: 1, we: 1, you: 1, they: 1, he: 1, she: 1, this: 1, that: 1, these: 1, those: 1, have: 1, has: 1, had: 1, will: 1, would: 1, can: 1, could: 1, do: 1, does: 1, did: 1, about: 1, from: 1, by: 1, as: 1, if: 1, when: 1, because: 1, then: 1, than: 1, too: 1, just: 1, some: 1, any: 1, many: 1, much: 1, there: 1, here: 1, what: 1, how: 1 };
+  var BLANK_EXTEND = { and: 1, but: 1, or: 1, so: 1, with: 1, in: 1, on: 1, at: 1, for: 1, of: 1, to: 1 };
+  function bareWord(tok) { return String(tok || "").toLowerCase().replace(/[^a-z']/g, ""); }
+  function blankOf(en) {
+    var tokens = String(en).trim().split(/\s+/).filter(Boolean);
+    var n = tokens.length;
+    if (!n) return null;
+    var words = tokens.slice();
+    var last = words[n - 1];
+    var m = last.match(/[.?!,;:]+$/);
+    var punct = m ? m[0] : "";
+    words[n - 1] = last.slice(0, last.length - punct.length);
+    var start = n - 2;
+    if (n <= 3) start = n - 1;
+    else if (BLANK_EXTEND[bareWord(words[start])] && n >= 6 && !BLANK_GLUE[bareWord(words[n - 3])]) start = n - 3;
+    return { before: words.slice(0, start).join(" "), blank: words.slice(start).join(" "), after: punct };
+  }
+  function buildBlankItems(t) {
+    var pool = topicPool(t);
+    if (!pool.length) return [];
+    var picked = pickSpread(pool, 2, 3);
+    var phrases = [], seen = {};
+    pool.concat(allShadowPool()).forEach(function (x) {
+      var b = blankOf(x.en);
+      if (b && b.blank && !seen[b.blank.toLowerCase()]) { seen[b.blank.toLowerCase()] = true; phrases.push(b.blank); }
+    });
+    return picked.map(function (p, i) {
+      var b = blankOf(p.en);
+      var correct = b.blank;
+      var wc = correct.split(" ").length;
+      var others = phrases.filter(function (x) { return x.toLowerCase() !== correct.toLowerCase(); });
+      var same = others.filter(function (x) { return x.split(" ").length === wc; });
+      var src = same.length >= 2 ? same : others;
+      var chips = [correct];
+      var start = src.length ? (seedNum(t.id + ":blank:" + i) % src.length) : 0;
+      for (var k = 0; k < src.length && chips.length < 3; k++) {
+        var cand = src[(start + k * 5) % src.length];
+        if (cand && chips.indexOf(cand) < 0 && cand.toLowerCase() !== correct.toLowerCase()) chips.push(cand);
+      }
+      var shuffled = seededShuffle(chips, t.id + ":blk:" + i + ":" + p.en);
+      return { en: p.en, ko: p.ko, before: b.before, blank: correct, after: b.after, chips: shuffled };
+    });
+  }
+
+  /* ---------- 학습 맵 렌더 ---------- */
+  function renderMap() {
+    var v = document.getElementById("viewMap");
+    if (!v) return;
+    if (game.mapTopic) { renderTopicDetail(v, gameTopic(game.mapTopic)); return; }
+    var next = nextRecommended();
+    var cleared = clearedStages(), total = totalStages();
+    var pct = Math.round((cleared / total) * 100);
+    var nodes = GAME_TOPICS.map(function (t, i) {
+      var st = topicStars(t.id), cl = topicClearedLevels(t.id), pg = game.progress[t.id] || {};
+      var cls = cl >= GAME_LEVELS.length ? "done" : (cl > 0 ? "progress" : "todo");
+      var isRec = !!(next && next.topic.id === t.id);
+      if (isRec) cls += " rec";
+      var pips = GAME_LEVELS.map(function (lv) { return '<span class="pip' + (pg[lv.id] ? " on" : "") + '"></span>'; }).join("");
+      return '<div class="map-node ' + cls + '" data-topic="' + t.id + '" role="listitem">' +
+        '<button type="button" class="map-node-btn" data-map-topic="' + t.id + '" aria-label="' + esc(t.name + " · 4단계 중 " + cl + "단계 완료" + (isRec ? " · 다음 추천" : "")) + '">' +
+          '<span class="map-bubble"><span class="map-emoji" aria-hidden="true">' + t.emoji + '</span><span class="map-bubble-count">' + (cl >= 4 ? "✓ 4/4" : cl + "/4") + '</span></span>' +
+          '<span class="map-info">' +
+            '<span class="map-name-row"><span class="map-name">' + esc(t.name) + '</span>' + (isRec ? '<span class="map-badge">다음 추천</span>' : "") + (cl >= 4 ? '<span class="map-done-badge">클리어</span>' : "") + '</span>' +
+            '<span class="map-sub">' + esc(t.sub) + ' · ★ ' + st + '/12</span>' +
+            '<span class="map-pips" aria-hidden="true">' + pips + '</span>' +
+          '</span>' +
+          '<span class="map-chev" aria-hidden="true">›</span>' +
+        '</button>' +
+        (i < GAME_TOPICS.length - 1 ? '<span class="map-link" aria-hidden="true"></span>' : "") +
+      '</div>';
+    }).join("");
+
+    v.innerHTML =
+      '<div class="map-wrap">' +
+        hudHTML() +
+        '<section class="card map-hero">' +
+          '<div class="map-hero-top"><span class="map-kicker">🎮 4단계 학습 맵</span><span class="map-count">' + cleared + ' / ' + total + ' 스테이지</span></div>' +
+          '<h2 class="map-title">듣고 → 퍼즐 → 빈칸 → 실전 보스</h2>' +
+          '<p class="map-desc">문장 맞추기로 익숙해진 다음, 단계별로 실전 오픽까지 올라가요.</p>' +
+          '<div class="map-progress" role="progressbar" aria-valuemin="0" aria-valuemax="' + total + '" aria-valuenow="' + cleared + '"><div class="map-progress-fill" style="width:' + pct + '%"></div></div>' +
+          '<div class="map-stats"><span>★ <b>' + totalStars() + '</b> / ' + maxStarsTotal() + '</span><span>🔥 최고 콤보 <b>' + game.bestCombo + '</b></span><span>🎯 클리어 <b>' + cleared + '</b></span></div>' +
+        '</section>' +
+        (next
+          ? '<button type="button" class="map-continue" data-map-start="' + next.topic.id + ':' + next.level.id + '"><span class="map-continue-kicker">▶ 이어서 학습</span><span class="map-continue-title">' + next.topic.emoji + ' ' + esc(next.topic.name) + ' · Lv.' + next.level.n + ' ' + esc(next.level.name) + '</span></button>'
+          : '<div class="map-allclear">🏆 40개 스테이지 모두 클리어! 아무 토픽이나 눌러 복습해 보세요.</div>') +
+        '<div class="map-path" role="list" aria-label="토픽 로드맵">' + nodes + '</div>' +
+      '</div>';
+    updateHud();
+  }
+
+  function renderTopicDetail(v, t) {
+    if (!t) { game.mapTopic = null; renderMap(); return; }
+    var pg = game.progress[t.id] || {};
+    var cl = topicClearedLevels(t.id);
+    var firstOpen = null;
+    for (var i = 0; i < GAME_LEVELS.length; i++) { if (!pg[GAME_LEVELS[i].id]) { firstOpen = GAME_LEVELS[i].id; break; } }
+    var cards = GAME_LEVELS.map(function (lv) {
+      var stars = pg[lv.id] || 0;
+      var isNext = (lv.id === firstOpen);
+      var cls = stars ? "stage-done" : (isNext ? "stage-next" : "stage-soft");
+      var starStr = stars ? "★".repeat(stars) + "☆".repeat(3 - stars) : "최대 ★★★";
+      return '<button type="button" class="stage-card ' + cls + '" data-stage="' + t.id + ':' + lv.id + '" aria-label="Lv.' + lv.n + ' ' + esc(lv.name) + (stars ? " · 별 " + stars + "개 클리어" : (isNext ? " · 추천" : " · 추천 순서")) + '">' +
+        '<span class="stage-ico" aria-hidden="true">' + lv.emoji + '</span>' +
+        '<span class="stage-body">' +
+          '<span class="stage-head"><b class="stage-name">Lv.' + lv.n + ' ' + esc(lv.name) + '</b><span class="stage-tag">' + esc(lv.tag) + '</span></span>' +
+          '<span class="stage-desc">' + esc(lv.desc) + '</span>' +
+          '<span class="stage-meta"><span class="stage-stars' + (stars ? " on" : "") + '">' + starStr + '</span><span class="stage-xp">+' + lv.xp + ' XP</span>' + (isNext ? '<span class="stage-badge">추천 시작</span>' : (!stars ? '<span class="stage-badge soft">🔒 순서 추천</span>' : "")) + '</span>' +
+        '</span>' +
+        '<span class="stage-chev" aria-hidden="true">›</span>' +
+      '</button>';
+    }).join("");
+    v.innerHTML =
+      '<div class="map-wrap">' +
+        hudHTML() +
+        '<div class="topic-top">' +
+          '<button type="button" class="icon-btn topic-back" data-map="back" aria-label="학습 맵으로">‹</button>' +
+          '<div class="topic-titles"><div class="topic-title">' + t.emoji + ' ' + esc(t.name) + '</div><div class="topic-sub">4단계 중 ' + cl + '단계 클리어 · ★ ' + topicStars(t.id) + ' / 12</div></div>' +
+        '</div>' +
+        '<div class="stage-list">' + cards + '</div>' +
+        '<p class="stage-note">순서대로 올라가면 좋아요. 🔒 표시가 있어도 탭하면 바로 복습할 수 있어요.</p>' +
+      '</div>';
+    updateHud();
+  }
+
+  function onMapClick(e) {
+    if (e.target.closest('[data-hud="sfx"]')) { toggleSfx(); return; }
+    if (e.target.closest('[data-map="back"]')) { game.mapTopic = null; setView("map"); window.scrollTo(0, 0); return; }
+    var go = e.target.closest("[data-map-start]");
+    if (go) {
+      var parts = go.dataset.mapStart.split(":");
+      startStage(parts[0], parts[1]);
+      return;
+    }
+    var node = e.target.closest("[data-map-topic]");
+    if (node) { game.mapTopic = node.dataset.mapTopic; setView("map"); window.scrollTo(0, 0); return; }
+    var stage = e.target.closest("[data-stage]");
+    if (stage) {
+      var pr = stage.dataset.stage.split(":");
+      startStage(pr[0], pr[1]);
+      return;
+    }
+  }
+
+  /* ---------- 스테이지 시작 · 플레이 ---------- */
+  function resetItem(p) {
+    p.quiz = { picked: -1, solved: false, wrong: [] };
+    p.puzzle = { placed: [], solved: false, hint: false, wrongFlag: false };
+    p.blank = { filled: false, followed: false, wrong: [] };
+  }
+  function startStage(topicId, lvId) {
+    var t = gameTopic(topicId), lv = gameLevelById(lvId);
+    if (!t || !lv) return;
+    if (lv.type === "boss") { startBoss(t); return; }
+    var items = lv.type === "quiz" ? buildQuizItems(t) : (lv.type === "puzzle" ? buildPuzzleItems(t) : buildBlankItems(t));
+    if (!items.length) { toast("준비된 문장이 없어요"); return; }
+    game.play = {
+      topicId: topicId, lvId: lvId, type: lv.type, items: items, idx: 0, mistakes: 0,
+      done: items.map(function () { return false; }), phase: "play", xp: 0, stars: 0
+    };
+    resetItem(game.play);
+    setView("game");
+  }
+  function bossQuestions(t) {
+    var ids = t.bossQids || t.qids || [];
+    return ids.map(function (id) { return gameQuestion(id); }).filter(Boolean);
+  }
+  function startBoss(t) {
+    if (!t) return;
+    var qs = bossQuestions(t);
+    if (!qs.length) { toast("준비된 질문이 없어요"); return; }
+    stopRecognition();
+    setGuideSetting(true, true);
+    state.guideTab = "blocks";
+    state.hintModelOpen = false;
+    closeHint();
+    state.session = {
+      mode: "boss", topicId: t.id, levelId: "lv4",
+      title: t.emoji + " " + t.name + " · Lv.4 보스전",
+      questions: qs, index: 0, messages: [], answers: []
+    };
+    game.play = null;
+    setView("chat");
+    enterQuestion();
+  }
+  function bossStars(s) {
+    var ans = (s && s.answers) || [], sum = 0, n = 0;
+    ans.forEach(function (a) { if (a.fb) { sum += estIndex(a.fb.estimatedGrade); n++; } });
+    if (!n) return 1;
+    var avg = sum / n, target = targetIndexFor(state.grade);
+    if (avg >= target) return 3;
+    if (avg >= target - 1) return 2;
+    return 1;
+  }
+  function completeBoss(s) {
+    var t = gameTopic(s.topicId) || GAME_TOPICS[0];
+    var stars = bossStars(s);
+    var earned = 30;
+    awardXp(earned, true);
+    saveStage(t.id, "lv4", stars);
+    playSfx("clear");
+    state.session = null;
+    state.aiBusy = false;
+    game.play = null;
+    game.mapTopic = t.id;
+    setView("map");
+    window.scrollTo(0, 0);
+    openBossClear(t, stars, earned);
+  }
+  function openBossClear(t, stars, xp) {
+    var nt = nextTopicAfter(t.id);
+    var html = '<div class="boss-clear" data-boss-clear>' +
+      '<div class="bc-burst" aria-hidden="true">🏆</div>' +
+      '<div class="bc-title">스테이지 클리어!</div>' +
+      '<div class="bc-sub">' + t.emoji + ' ' + esc(t.name) + ' · Lv.4 실전 오픽 보스전</div>' +
+      '<div class="bc-stars" aria-label="별 ' + stars + '개">' + "★".repeat(stars) + "☆".repeat(3 - stars) + '</div>' +
+      '<div class="bc-xp">+' + xp + ' XP</div>' +
+      (nt
+        ? '<div class="bc-next-label">다음 추천 토픽</div><button type="button" class="primary-btn bc-next" data-bc="next" data-topic="' + nt.id + '">' + nt.emoji + ' ' + esc(nt.name) + ' 도전 →</button>'
+        : '<div class="bc-next-label">🎉 모든 토픽을 클리어했어요!</div>') +
+      '<div class="bc-actions"><button type="button" class="ghost-btn" data-bc="map">학습 맵으로</button><button type="button" class="ghost-btn" data-bc="close">닫기</button></div>' +
+    '</div>';
+    var root = openModal(html);
+    var nextBtn = $('[data-bc="next"]', root);
+    if (nextBtn) nextBtn.addEventListener("click", function () { closeModal(); game.mapTopic = nt.id; setView("map"); window.scrollTo(0, 0); });
+    $('[data-bc="map"]', root).addEventListener("click", function () { closeModal(); game.mapTopic = null; setView("map"); window.scrollTo(0, 0); });
+    $('[data-bc="close"]', root).addEventListener("click", closeModal);
+  }
+
+  function renderGame() {
+    var v = document.getElementById("viewGame");
+    if (!v) return;
+    var p = game.play;
+    if (!p) { v.innerHTML = ""; return; }
+    var t = gameTopic(p.topicId), lv = gameLevelById(p.lvId);
+    var head =
+      '<div class="game-top">' +
+        '<button type="button" class="icon-btn game-back" data-g3="back" aria-label="토픽 단계로 돌아가기">‹</button>' +
+        '<div class="game-titles"><div class="game-topic">' + t.emoji + ' ' + esc(t.name) + '</div><div class="game-title">Lv.' + lv.n + ' ' + esc(lv.name) + '</div></div>' +
+        '<span class="game-progress">' + (p.phase === "clear" ? p.items.length : Math.min(p.idx + 1, p.items.length)) + ' / ' + p.items.length + '</span>' +
+      '</div>' +
+      hudHTML();
+    if (p.phase === "clear") {
+      v.innerHTML = '<div class="game-wrap">' + head + stageClearHTML(p, t, lv) + '</div>';
+      updateHud();
+      return;
+    }
+    var dots = p.items.map(function (_, i) {
+      return '<span class="game-dot' + (p.done[i] ? " done" : (i === p.idx ? " cur" : "")) + '"></span>';
+    }).join("");
+    var body = p.type === "quiz" ? quizHTML(p) : (p.type === "puzzle" ? puzzleHTML(p) : blankHTML(p));
+    v.innerHTML = '<div class="game-wrap">' + head + '<div class="game-dots" aria-hidden="true">' + dots + '</div>' + body + '</div>';
+    updateHud();
+  }
+
+  function nextBtnHTML(p) {
+    var last = p.idx >= p.items.length - 1;
+    return '<div class="game-next-row"><button type="button" class="primary-btn game-next" data-g3="next-item">' + (last ? "🏁 스테이지 완료 보기 →" : "다음 문장 →") + '</button></div>';
+  }
+  function quizHTML(p) {
+    var it = p.items[p.idx], st = p.quiz, lv = gameLevelById(p.lvId);
+    var keys = ["A", "B", "C", "D", "E"];
+    var choices = it.choices.map(function (ko, i) {
+      var cls = "quiz-choice";
+      var dis = st.solved || st.wrong.indexOf(i) >= 0;
+      if (st.solved && ko === it.ko) cls += " is-correct";
+      if (st.wrong.indexOf(i) >= 0) cls += " is-wrong";
+      return '<button type="button" class="' + cls + '" data-g3="choice" data-i="' + i + '"' + (dis ? " disabled" : "") + '>' +
+        '<span class="choice-key" aria-hidden="true">' + keys[i] + '</span><span class="choice-text">' + esc(ko) + '</span></button>';
+    }).join("");
+    var fb = "";
+    if (st.solved) fb = '<div class="game-feedback ok">🎉 정답! +' + lv.xp + ' XP</div>' + nextBtnHTML(p);
+    else if (st.wrong.length) fb = '<div class="game-feedback no">아쉬워요! 다시 들어 보고 골라 보세요.</div>';
+    return '<div class="game-card quiz-card">' +
+      '<div class="quiz-listen">' +
+        '<span class="prompt-label">👂 영어를 듣고 알맞은 뜻을 고르세요</span>' +
+        '<div class="listen-row">' +
+          '<button type="button" class="listen-btn primary" data-g3="speak" data-text="' + esc(it.en) + '" data-rate="0.85">🔊 0.85x</button>' +
+          '<button type="button" class="listen-btn" data-g3="speak" data-text="' + esc(it.en) + '" data-rate="1.0">🔊 1.0x</button>' +
+        '</div>' +
+      '</div>' +
+      (st.solved
+        ? '<div class="quiz-reveal solved"><p class="quiz-en">' + esc(it.en) + '</p><p class="quiz-ko">' + esc(it.ko) + '</p></div>'
+        : '<div class="quiz-reveal">정답을 고르면 영어 문장과 해석이 보여요</div>') +
+      '<div class="quiz-choices">' + choices + '</div>' +
+      fb +
+    '</div>';
+  }
+  function puzzleHTML(p) {
+    var it = p.items[p.idx], st = p.puzzle, lv = gameLevelById(p.lvId);
+    var placed = st.placed;
+    var inSlot = {};
+    placed.forEach(function (bi) { inSlot[bi] = true; });
+    var slotBlocks = placed.map(function (bi, k) {
+      return '<button type="button" class="pblock placed" data-g3="unplace" data-k="' + k + '"' + (st.solved ? " disabled" : "") + '>' + esc(it.blocks[bi]) + '</button>';
+    }).join("");
+    var poolBlocks = it.order.filter(function (bi) { return !inSlot[bi]; }).map(function (bi) {
+      return '<button type="button" class="pblock" data-g3="place" data-b="' + bi + '"' + (st.solved ? " disabled" : "") + '>' + esc(it.blocks[bi]) + '</button>';
+    }).join("");
+    var ready = placed.length === it.blocks.length && !st.solved;
+    var fb = "";
+    if (st.solved) fb = '<div class="game-feedback ok">🎉 완벽해요! +' + lv.xp + ' XP · 자동으로 들려드려요 🔊</div>' + nextBtnHTML(p);
+    else if (st.wrongFlag) fb = '<div class="game-feedback no">순서가 조금 달라요. 블록을 눌러 다시 배열해 보세요.</div>';
+    else if (st.hint) fb = '<div class="game-feedback">💡 첫 블록은 “' + esc(it.blocks[0]) + '” 예요</div>';
+    return '<div class="game-card puzzle-card">' +
+      '<div class="puzzle-prompt">' +
+        '<span class="prompt-label">🧩 뜻에 맞게 블록을 순서대로 탭하세요</span>' +
+        '<p class="puzzle-ko">' + esc(it.ko) + '</p>' +
+      '</div>' +
+      '<div class="puzzle-slot' + (placed.length ? "" : " empty") + (st.solved ? " ok" : "") + (st.wrongFlag ? " wrong" : "") + '">' + (placed.length ? slotBlocks : '<span class="slot-placeholder">아래 블록을 탭해서 문장을 완성하세요</span>') + '</div>' +
+      (st.solved ? "" :
+        '<div class="puzzle-pool">' + poolBlocks + '</div>' +
+        '<div class="puzzle-actions">' +
+          '<button type="button" class="ghost-btn hint-btn" data-g3="hint">💡 힌트</button>' +
+          '<button type="button" class="primary-btn check-btn" data-g3="check"' + (ready ? "" : " disabled") + '>확인</button>' +
+        '</div>') +
+      fb +
+    '</div>';
+  }
+  function blankHTML(p) {
+    var it = p.items[p.idx], st = p.blank, lv = gameLevelById(p.lvId);
+    var slot = st.filled ? '<span class="blank-slot filled">' + esc(it.blank) + '</span>' : '<span class="blank-slot empty" aria-label="빈칸">____</span>';
+    var chips = it.chips.map(function (c, i) {
+      var cls = "bchip";
+      var dis = st.filled || st.wrong.indexOf(i) >= 0;
+      if (st.filled && c === it.blank) cls += " is-correct";
+      if (st.wrong.indexOf(i) >= 0) cls += " is-wrong";
+      return '<button type="button" class="' + cls + '" data-g3="chip" data-i="' + i + '"' + (dis ? " disabled" : "") + '>' + esc(c) + '</button>';
+    }).join("");
+    var fb = "";
+    if (st.filled && !st.followed) fb = '<div class="game-feedback ok">🎉 정답! +' + lv.xp + ' XP · 0.85x로 듣고 따라 말해 보세요</div>';
+    else if (st.filled && st.followed) fb = '<div class="game-feedback ok">👏 따라 말했어요!</div>' + nextBtnHTML(p);
+    else if (st.wrong.length) fb = '<div class="game-feedback no">아쉬워요, 다시 골라 보세요!</div>';
+    return '<div class="game-card blank-card">' +
+      '<div class="blank-prompt">' +
+        '<span class="prompt-label">🗣️ 빈칸에 알맞은 표현을 고르세요</span>' +
+        '<p class="blank-ko">' + esc(it.ko) + '</p>' +
+      '</div>' +
+      '<p class="blank-sentence"><span class="bs-before">' + esc(it.before) + '</span> ' + slot + '<span class="bs-after">' + esc(it.after) + '</span></p>' +
+      '<div class="blank-chips">' + chips + '</div>' +
+      (st.filled ? '<div class="blank-follow">' +
+          '<button type="button" class="listen-btn primary" data-g3="speak" data-text="' + esc(it.en) + '" data-rate="0.85">🔊 0.85x</button>' +
+          '<button type="button" class="listen-btn" data-g3="speak" data-text="' + esc(it.en) + '" data-rate="1.0">🔊 1.0x</button>' +
+          '<button type="button" class="primary-btn follow-btn" data-g3="follow" aria-pressed="' + (st.followed ? "true" : "false") + '"' + (st.followed ? " disabled" : "") + '>' + (st.followed ? "✓ 따라 말했어요" : "🎤 따라 말했어요") + '</button>' +
+        '</div>' : "") +
+      fb +
+    '</div>';
+  }
+  function stageClearHTML(p, t, lv) {
+    var nextLv = GAME_LEVELS[gameLevelIndex(lv.id) + 1] || null;
+    return '<div class="stage-clear card">' +
+      '<div class="clear-emoji" aria-hidden="true">🏆</div>' +
+      '<div class="clear-title">스테이지 클리어!</div>' +
+      '<div class="clear-sub">' + t.emoji + ' ' + esc(t.name) + ' · Lv.' + lv.n + ' ' + esc(lv.name) + '</div>' +
+      '<div class="clear-stars" aria-label="별 ' + p.stars + '개">' + "★".repeat(p.stars) + "☆".repeat(3 - p.stars) + '</div>' +
+      '<div class="clear-xp">이번 스테이지 +' + p.xp + ' XP</div>' +
+      '<div class="clear-actions">' +
+        (nextLv ? '<button type="button" class="primary-btn" data-g3="next-stage">Lv.' + nextLv.n + ' ' + esc(nextLv.name) + ' 도전 →</button>' : "") +
+        '<button type="button" class="ghost-btn" data-g3="clear-topic">토픽 단계로</button>' +
+        '<button type="button" class="ghost-btn" data-g3="map">학습 맵으로</button>' +
+      '</div>' +
+    '</div>';
+  }
+  function finishStage(p) {
+    var stars = p.mistakes === 0 ? 3 : (p.mistakes === 1 ? 2 : 1);
+    p.stars = stars;
+    p.phase = "clear";
+    saveStage(p.topicId, p.lvId, stars);
+    playSfx("clear");
+    renderGame();
+    window.scrollTo(0, 0);
+  }
+
+  function onGameClick(e) {
+    if (e.target.closest('[data-hud="sfx"]')) { toggleSfx(); return; }
+    var btn = e.target.closest("[data-g3]");
+    if (!btn) return;
+    var act = btn.dataset.g3;
+    var p = game.play;
+    if (act === "back") {
+      var tid = p ? p.topicId : null;
+      game.play = null;
+      if (tid) game.mapTopic = tid;
+      setView("map");
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (!p) return;
+    var lv = gameLevelById(p.lvId);
+    if (act === "speak") { speak(btn.dataset.text, btn.dataset.rate || ""); return; }
+    if (p.phase === "clear") {
+      if (act === "next-stage") { var nl = GAME_LEVELS[gameLevelIndex(lv.id) + 1]; if (nl) startStage(p.topicId, nl.id); return; }
+      if (act === "clear-topic") { game.play = null; game.mapTopic = p.topicId; setView("map"); window.scrollTo(0, 0); return; }
+      if (act === "map") { game.play = null; game.mapTopic = null; setView("map"); window.scrollTo(0, 0); return; }
+      return;
+    }
+    if (act === "next-item") {
+      if (p.idx < p.items.length - 1) { p.idx++; resetItem(p); renderGame(); window.scrollTo(0, 0); }
+      else finishStage(p);
+      return;
+    }
+    if (p.type === "quiz" && act === "choice") {
+      if (p.quiz.solved) return;
+      var it = p.items[p.idx], ci = +btn.dataset.i;
+      if (it.choices[ci] === it.ko) {
+        p.quiz.solved = true; p.quiz.picked = ci; p.done[p.idx] = true;
+        p.xp += lv.xp;
+        awardXp(lv.xp, true);
+        playSfx("correct"); hudPop('[data-hud="combo"]');
+        renderGame();
+      } else {
+        p.quiz.wrong.push(ci); p.mistakes++;
+        breakCombo(); playSfx("wrong");
+        renderGame(); shakeEl(".quiz-card");
+      }
+      return;
+    }
+    if (p.type === "puzzle") {
+      var it2 = p.items[p.idx], st = p.puzzle;
+      if (st.solved) return;
+      if (act === "place") {
+        var bi = +btn.dataset.b;
+        if (st.placed.indexOf(bi) >= 0) return;
+        st.placed.push(bi); st.wrongFlag = false;
+        playSfx("tap"); renderGame();
+        return;
+      }
+      if (act === "unplace") {
+        var k = +btn.dataset.k;
+        if (k < 0 || k >= st.placed.length) return;
+        st.placed.splice(k, 1); st.wrongFlag = false;
+        playSfx("tap"); renderGame();
+        return;
+      }
+      if (act === "hint") {
+        st.placed = [0]; st.hint = true; st.wrongFlag = false;
+        playSfx("tap"); renderGame();
+        return;
+      }
+      if (act === "check") {
+        if (st.placed.length !== it2.blocks.length) return;
+        var built = st.placed.map(function (x) { return it2.blocks[x]; }).join(" ");
+        if (built === it2.en.replace(/\s+/g, " ").trim()) {
+          st.solved = true; p.done[p.idx] = true;
+          p.xp += lv.xp;
+          awardXp(lv.xp, true);
+          playSfx("correct"); hudPop('[data-hud="combo"]');
+          speak(it2.en);
+          renderGame();
+        } else {
+          st.wrongFlag = true; p.mistakes++;
+          breakCombo(); playSfx("wrong");
+          renderGame(); shakeEl(".puzzle-slot");
+        }
+        return;
+      }
+      return;
+    }
+    if (p.type === "blank") {
+      var it3 = p.items[p.idx], st3 = p.blank;
+      if (act === "chip" && !st3.filled) {
+        var idx3 = +btn.dataset.i, chip = it3.chips[idx3];
+        if (chip === it3.blank) {
+          st3.filled = true;
+          p.xp += lv.xp;
+          awardXp(lv.xp, true);
+          playSfx("correct"); hudPop('[data-hud="combo"]');
+          speak(it3.en, "0.85");
+          renderGame();
+        } else {
+          st3.wrong.push(idx3); p.mistakes++;
+          breakCombo(); playSfx("wrong");
+          renderGame(); shakeEl(".blank-sentence");
+        }
+        return;
+      }
+      if (act === "follow" && st3.filled && !st3.followed) {
+        st3.followed = true; p.done[p.idx] = true;
+        playSfx("tap"); renderGame();
+        return;
+      }
+    }
+  }
+
   /* ================= Views / bindings ================= */
   function setView(v) {
     state.view = v;
     document.body.dataset.view = v;
-    ["home", "vocab", "survey", "chat", "report"].forEach(function (name) {
+    ["home", "vocab", "survey", "chat", "report", "map", "game"].forEach(function (name) {
       var el = document.getElementById("view" + name.charAt(0).toUpperCase() + name.slice(1));
       if (el) el.hidden = name !== v;
     });
@@ -1837,6 +2629,8 @@
     if (v === "vocab") { renderVocab(); window.scrollTo(0, 0); }
     if (v === "survey") { renderSurvey(); window.scrollTo(0, 0); }
     if (v === "report") window.scrollTo(0, 0);
+    if (v === "map") { renderMap(); window.scrollTo(0, 0); }
+    if (v === "game") { renderGame(); window.scrollTo(0, 0); }
     $$(".tab-item").forEach(function (b) { b.setAttribute("aria-selected", String(b.dataset.tab === v)); });
   }
 
@@ -1850,7 +2644,12 @@
 
     $$(".tab-item").forEach(function (b) {
       b.addEventListener("click", function () {
-        if (b.dataset.tab === state.view) { window.scrollTo(0, 0); return; }
+        if (b.dataset.tab === state.view) {
+          if (b.dataset.tab === "map" && game.mapTopic) { game.mapTopic = null; renderMap(); }
+          window.scrollTo(0, 0);
+          return;
+        }
+        if (b.dataset.tab === "map") game.mapTopic = null;
         setView(b.dataset.tab);
       });
     });
@@ -1860,6 +2659,7 @@
       var g = e.target.closest(".grade-chip");
       if (g) { selectGrade(g.dataset.grade); return; }
       if (e.target.closest("#editSurveyBtn")) { setView("survey"); return; }
+      if (e.target.closest("#heroMap")) { setView("map"); return; }
       if (e.target.closest("#heroGuide")) { startGuidePractice(); return; }
       if (e.target.closest("#heroFree")) { startSingle("recommend", state.rec.q, "✨ 오늘의 추천"); return; }
       if (e.target.closest("#heroRec")) { startGuidePractice(); return; }
@@ -1961,13 +2761,18 @@
 
     // Chat
     $("#chatBack").addEventListener("click", function () {
+      var bossTopic = (state.session && state.session.mode === "boss") ? state.session.topicId : null;
       state.session = null;
       state.aiBusy = false;
       stopTimer();
       stopRecognition();
       closeHint();
-      setView("home");
+      if (bossTopic) { game.mapTopic = bossTopic; setView("map"); }
+      else setView("home");
     });
+    // v3 학습 맵 · 게임 뷰
+    $("#viewMap").addEventListener("click", onMapClick);
+    $("#viewGame").addEventListener("click", onGameClick);
     $("#chatList").addEventListener("click", onChatListClick);
     $("#chatList").addEventListener("click", onGuideClick);
     $("#hintBtn").addEventListener("click", toggleHint);
@@ -2015,15 +2820,28 @@
 
   // Small debug surface for local verification (no secrets).
   window.__SF = {
-    version: "2.0",
+    version: "3.0",
     state: state,
+    game: game,
+    GAME_TOPICS: GAME_TOPICS,
+    GAME_LEVELS: GAME_LEVELS,
     buildModel: buildModel,
     buildAiPrompt: buildAiPrompt,
     gradeOffline: gradeOffline,
     GEMINI_MODELS: GEMINI_MODELS,
     isGuideOn: isGuideOn,
     composeGuide: composeGuide,
-    guideShadowSentences: guideShadowSentences
+    guideShadowSentences: guideShadowSentences,
+    topicPool: topicPool,
+    buildQuizItems: buildQuizItems,
+    buildPuzzleItems: buildPuzzleItems,
+    buildBlankItems: buildBlankItems,
+    puzzleChunks: puzzleChunks,
+    blankOf: blankOf,
+    playSfx: playSfx,
+    toggleSfx: toggleSfx,
+    bossStars: bossStars,
+    nextRecommended: nextRecommended
   };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
